@@ -1,45 +1,54 @@
-use serde::Deserialize;
-use rayon::prelude::*;
-use anyhow::{Result, anyhow};
-use crate::task::Task;
-use std::process::Command;
+use crate::task::{Task, TaskResult};
 
-#[derive(Debug, Deserialize)]
+pub enum FlowExecutionMode {
+    Sequential,
+    Parallel,
+}
+
+pub struct Conditional {
+    pub condition: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
 pub struct TaskFlow {
-	pub tasks: Vec<Task>,
+    pub tasks: Vec<(Option<Conditional>, Task)>,
+    pub mode: FlowExecutionMode,
 }
 
 impl TaskFlow {
-	/// Executes all tasks in the flow with respect to sequential/parallel execution and conditions
-	pub fn execute(&self) -> Result<()> {
-		let mut context = String::new();
-		for task in &self.tasks {
-			if !task.should_run(&context) {
-				continue;
-			}
-			if task.parallel {
-				let results: Vec<_> = self.tasks
-					.par_iter()
-					.filter(|t| t.parallel)
-					.map(|t| Self::run_task(t))
-					.collect();
-				for result in results { result?; }
-			} else {
-				Self::run_task(task)?;
-			}
-		}
-		Ok(())
-	}
-	
-	fn run_task(task: &Task) -> Result<()> {
-		let output = Command::new("sh")
-			.arg("-c")
-			.arg(&task.command)
-			.output()?;
-		if output.status.success() {
-			Ok(())
-		} else {
-			Err(anyhow!("Task {} failed", task.name))
-		}
-	}
+    pub fn new(mode: FlowExecutionMode) -> Self {
+        TaskFlow {
+            tasks: Vec::new(),
+            mode,
+        }
+    }
+
+    pub fn add_task(&mut self, task: Task, conditional: Option<Conditional>) {
+        self.tasks.push((conditional, task));
+    }
+
+    pub fn execute(&self) -> Vec<TaskResult> {
+        match self.mode {
+            FlowExecutionMode::Sequential => {
+                let mut results = Vec::new();
+                for (cond, task) in &self.tasks {
+                    if cond.as_ref().map_or(true, |c| (c.condition)()) {
+                        results.push(task.run());
+                    }
+                }
+                results
+            }
+            FlowExecutionMode::Parallel => {
+                use std::thread;
+                let mut handles = Vec::new();
+                for (cond, task) in &self.tasks {
+                    let should_run = cond.as_ref().map_or(true, |c| (c.condition)());
+                    if should_run {
+                        let t = task.clone();
+                        handles.push(thread::spawn(move || t.run()));
+                    }
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            }
+        }
+    }
 }

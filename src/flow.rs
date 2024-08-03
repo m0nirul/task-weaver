@@ -1,54 +1,63 @@
-use crate::task::{Task, TaskResult};
+use crate::task::runner::TaskRunner;
+use crate::task::types::{Task, TaskResult};
 
-pub enum FlowExecutionMode {
+#[derive(Debug)]
+pub enum ExecutionMode {
     Sequential,
     Parallel,
 }
 
-pub struct Conditional {
-    pub condition: Box<dyn Fn() -> bool + Send + Sync>,
+#[derive(Debug)]
+pub struct Flow {
+    pub tasks: Vec<Task>,
+    pub mode: ExecutionMode,
 }
 
-pub struct TaskFlow {
-    pub tasks: Vec<(Option<Conditional>, Task)>,
-    pub mode: FlowExecutionMode,
-}
-
-impl TaskFlow {
-    pub fn new(mode: FlowExecutionMode) -> Self {
-        TaskFlow {
-            tasks: Vec::new(),
-            mode,
-        }
-    }
-
-    pub fn add_task(&mut self, task: Task, conditional: Option<Conditional>) {
-        self.tasks.push((conditional, task));
+impl Flow {
+    pub fn new(tasks: Vec<Task>, mode: ExecutionMode) -> Self {
+        Flow { tasks, mode }
     }
 
     pub fn execute(&self) -> Vec<TaskResult> {
         match self.mode {
-            FlowExecutionMode::Sequential => {
-                let mut results = Vec::new();
-                for (cond, task) in &self.tasks {
-                    if cond.as_ref().map_or(true, |c| (c.condition)()) {
-                        results.push(task.run());
-                    }
-                }
-                results
-            }
-            FlowExecutionMode::Parallel => {
-                use std::thread;
-                let mut handles = Vec::new();
-                for (cond, task) in &self.tasks {
-                    let should_run = cond.as_ref().map_or(true, |c| (c.condition)());
-                    if should_run {
-                        let t = task.clone();
-                        handles.push(thread::spawn(move || t.run()));
-                    }
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            ExecutionMode::Sequential => self.execute_sequential(),
+            ExecutionMode::Parallel => self.execute_parallel(),
+        }
+    }
+
+    fn execute_sequential(&self) -> Vec<TaskResult> {
+        let mut results = Vec::new();
+        for task in &self.tasks {
+            let result = TaskRunner::run(task);
+            results.push(result);
+            // If a task failed, stop execution
+            if !result.success {
+                break;
             }
         }
+        results
+    }
+
+    fn execute_parallel(&self) -> Vec<TaskResult> {
+        use std::thread;
+        use std::sync::{Arc, Mutex};
+
+        let results = Arc::new(Mutex::new(Vec::with_capacity(self.tasks.len())));
+        let mut handles = vec![];
+
+        for task in self.tasks.iter() {
+            let task = task.clone();
+            let results = Arc::clone(&results);
+            let handle = thread::spawn(move || {
+                let result = TaskRunner::run(&task);
+                results.lock().unwrap().push(result);
+            });
+            handles.push(handle);
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+        let res = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
+        res
     }
 }
